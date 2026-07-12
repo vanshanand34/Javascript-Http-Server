@@ -1,13 +1,41 @@
 const net = require("net");
 const fs = require("fs");
+const { promisify } = require("util");
+const zlib = require("zlib");
+const gzip = promisify(zlib.gzip);
 
 
-function getContentWithLength(stringToReturn, customHeaders = "", contentType = "text/plain") {
-    const response = (
-        `HTTP/1.1 200 OK\r\nContent-Type: ${contentType}\r\n` +
-        `Content-Length: ${stringToReturn.length}` +
-        `${customHeaders}\r\n\r\n` + `${stringToReturn}`
-    );
+async function getContentWithLength(
+    stringToReturn,
+    customHeaders = "",
+    contentType = "text/plain",
+    encodingType = "",
+) {
+    let compressedContent = null;
+
+    if (encodingType?.includes("gzip")) {
+        // Compress data to return
+        compressedContent = await gzip(stringToReturn);
+        compressedContent = compressedContent.toString("base64");
+    }
+
+    var contentEncodingHeader = "";
+
+    if (compressedContent) {
+        contentEncodingHeader = "\r\nContent-Encoding: gzip";
+    } else {
+        compressedContent = stringToReturn;
+    }
+
+    console.log(compressedContent);
+
+    const response =
+        `HTTP/1.1 200 OK` +
+        contentEncodingHeader +
+        `\r\nContent-Type: ${contentType}` +
+        `\r\nContent-Length: ${compressedContent.length}` +
+        `${customHeaders}\r\n\r\n` +
+        `${compressedContent}`;
     return response;
 }
 
@@ -15,14 +43,14 @@ function getFileContent(directory, files, fileRequested) {
     try {
         let fileFound = null;
         for (const file of files) {
-            if (file.split('.')[0] == fileRequested) {
+            if (file.split(".")[0] == fileRequested) {
                 fileFound = file;
                 break;
             }
         }
         if (!fileFound) return null;
         const path = `${directory}/${fileFound}`;
-        const file = fs.readFileSync(path, 'utf-8');
+        const file = fs.readFileSync(path, "utf-8");
         return file;
     } catch (err) {
         console.log("Error while reading file : " + err);
@@ -30,13 +58,12 @@ function getFileContent(directory, files, fileRequested) {
     }
 }
 
-
-const server = net.createServer((socket) => {
+const server = net.createServer(async (socket) => {
     console.log(process.argv);
     socket.on("close", () => {
         socket.end();
     });
-    socket.on("data", (data) => {
+    socket.on("data", async (data) => {
         const request = data.toString();
         const requestData = request.split("\r\n");
 
@@ -48,7 +75,7 @@ const server = net.createServer((socket) => {
         // Parsing the request headers untill empty line indicating end of headers and start of body
         const headers = {};
         for (const requestPart of requestData.slice(1)) {
-            if (requestPart == '') break;
+            if (requestPart == "") break;
             const parsedHeader = requestPart.split(": ");
             headers[parsedHeader[0]] = parsedHeader.slice(1).join(": ");
         }
@@ -57,8 +84,17 @@ const server = net.createServer((socket) => {
         const requestBody = requestData[requestData.length - 1];
 
         // Building response headers (if any)
-        let closeConnectionHeader = headers["Connection"] == "close" ? "\r\nConnection: close" : "";
-        let encodingHeader = headers['Accept-Encoding'] == 'gzip' ? "\r\nContent-Encoding: gzip" : "";
+        let closeConnectionHeader =
+            headers["Connection"] == "close" ? "\r\nConnection: close" : "";
+
+        let encodingHeader = "";
+        let encodingType = null;
+
+        if (headers["Accept-Encoding"]?.includes("gzip")) {
+            encodingHeader = "\r\nContent-Encoding: gzip";
+            encodingType = "gzip";
+        }
+
         let responseHeaders = closeConnectionHeader + encodingHeader;
 
         console.log(requestMethod, requestPath, headers);
@@ -66,16 +102,25 @@ const server = net.createServer((socket) => {
         try {
             if (requestPath == "/") {
                 socket.write(`HTTP/1.1 200 OK${responseHeaders}\r\n\r\n`);
-            }
-            else if (requestPath.includes("/echo/")) {
+            } else if (requestPath.includes("/echo/")) {
                 const stringToReturn = requestPath.split("/echo/")[1];
-                socket.write(getContentWithLength(stringToReturn, responseHeaders));
-            }
-            else if (requestPath.includes("user-agent")) {
-                let userAgent = headers['User-Agent'] || "";
-                socket.write(getContentWithLength(userAgent, responseHeaders));
-            }
-            else if (requestPath.startsWith("/files/")) {
+                socket.write(await getContentWithLength(
+                    stringToReturn,
+                    responseHeaders,
+                    undefined,
+                    (encodingType = encodingType),
+                ));
+            } else if (requestPath.includes("user-agent")) {
+                let userAgent = headers["User-Agent"] || "";
+                socket.write(
+                    (await getContentWithLength(
+                        userAgent,
+                        responseHeaders,
+                        undefined,
+                        (encodingType = encodingType),
+                    )),
+                );
+            } else if (requestPath.startsWith("/files/")) {
                 const directory = process.argv[3];
                 const files = fs.readdirSync(directory);
                 const fileRequested = requestPath.split("/files/")[1];
@@ -83,9 +128,12 @@ const server = net.createServer((socket) => {
                     const fileContent = getFileContent(directory, files, fileRequested);
                     if (fileContent) {
                         socket.write(
-                            getContentWithLength(
-                                fileContent, responseHeaders, contentType = "application/octet-stream"
-                            )
+                            (await getContentWithLength(
+                                fileContent,
+                                responseHeaders,
+                                (contentType = "application/octet-stream"),
+                                (encodingType = encodingType),
+                            )),
                         );
                     } else {
                         socket.write(`HTTP/1.1 404 Not Found${responseHeaders}\r\n\r\n`);
@@ -104,13 +152,11 @@ const server = net.createServer((socket) => {
                 console.log("`Connection: close` header detected, closing connection");
                 return;
             }
-
         } catch (err) {
             console.log(err);
             socket.write(`HTTP/1.1 404 Not Found\r\n\r\n`);
             socket.end();
         }
-
     });
 });
 
